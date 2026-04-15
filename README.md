@@ -1,6 +1,6 @@
 # Faker Unlocker — Xposed Module
 
-An Xposed/LSPosed module that unlocks all VIP features in **Android Faker** (`com.android1500.androidfaker`) for educational/practice purposes.
+An Xposed/LSPosed module that unlocks all VIP features in **Android Faker v2 beta** (`com.android1500.androidfaker`) for educational/practice purposes.
 
 ## Usage
 
