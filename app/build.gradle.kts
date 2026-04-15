@@ -37,6 +37,8 @@ android {
     }
 }
 
+base.archivesName.set("FakerUnlocker-v${android.defaultConfig.versionName}")
+
 dependencies {
     compileOnly("com.github.deltazefiro:XposedBridge:main-SNAPSHOT")
     implementation(libs.androidx.core.ktx)
