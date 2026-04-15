@@ -48,6 +48,10 @@ public class MainHook implements IXposedHookLoadPackage {
         // LAYER 0: Native anti-tamper neutralization for UI App
         patches.installUiAppNativeBypass(cl);
 
+        // Cache the decrypted spoofing DEX so target apps can load it
+        // (they may not have PackageManager visibility to the Faker package)
+        patches.cacheDecryptedDex(apkPath);
+
         ensureDexKitLoaded();
 
         // DexKit-resolved hooks

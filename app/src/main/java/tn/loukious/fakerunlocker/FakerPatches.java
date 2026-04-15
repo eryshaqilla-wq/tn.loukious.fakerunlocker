@@ -25,6 +25,7 @@ final class FakerPatches {
     private static final String MODULE_MAIN_CLASS = "com.android1500.androidfaker.data.loader.ModuleMain";
     private static final String SIGNATURE_VALIDATOR_CLASS = "kotlin.ep5";
     private static final String FALLBACK_SIGNATURE_HASH = "A925ABEC4F662D1B8FA1253C086BB0950B2EBA0A9C457151CC12A243F6A75440";
+    private static final String DEX_CACHE_PATH = "/data/local/tmp/faker_spoofing_dex.bin";
     private static final long FAR_FUTURE_EPOCH_SECONDS = 4102444800L;
 
     private final String tag;
@@ -43,6 +44,55 @@ final class FakerPatches {
 
     void installUiAppNativeBypass(final ClassLoader cl) {
         installNativeBypass(cl, true, true, true, false);
+    }
+
+    /**
+     * Extracts and caches the spoofing DEX to a world-readable location so that
+     * target app processes can load it without needing PackageManager access.
+     * A sidecar stamp file records the Faker APK's lastModified time so we can
+     * detect when the cache is outdated after an app update.
+     */
+    void cacheDecryptedDex(String fakerApkPath) {
+        try {
+            java.io.File apkFile = new java.io.File(fakerApkPath);
+            long apkStamp = apkFile.lastModified();
+
+            // Skip re-caching if the stamp hasn't changed (same APK version)
+            java.io.File stampFile = new java.io.File(DEX_CACHE_PATH + ".stamp");
+            if (stampFile.isFile()) {
+                try {
+                    String existing = new java.util.Scanner(stampFile).useDelimiter("\\A").next().trim();
+                    if (String.valueOf(apkStamp).equals(existing)) {
+                        XposedBridge.log(tag + ": DEX cache up-to-date, skipping re-cache");
+                        return;
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            byte[] dex = DexExtractor.extractFromApk(fakerApkPath);
+            if (dex == null || dex.length == 0) {
+                XposedBridge.log(tag + ": [WARN] Could not extract DEX for caching");
+                return;
+            }
+
+            // Write DEX cache
+            java.io.File cacheFile = new java.io.File(DEX_CACHE_PATH);
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(cacheFile);
+            fos.write(dex);
+            fos.close();
+            cacheFile.setReadable(true, false);
+
+            // Write stamp (APK lastModified)
+            java.io.FileOutputStream sfos = new java.io.FileOutputStream(stampFile);
+            sfos.write(String.valueOf(apkStamp).getBytes());
+            sfos.close();
+            stampFile.setReadable(true, false);
+
+            XposedBridge.log(tag + ": [OK] Cached DEX to " + DEX_CACHE_PATH
+                    + " (" + dex.length + " bytes, stamp=" + apkStamp + ")");
+        } catch (Throwable t) {
+            XposedBridge.log(tag + ": [WARN] DEX cache write failed: " + t.getMessage());
+        }
     }
 
     /**
@@ -151,18 +201,55 @@ final class FakerPatches {
     }
 
     /**
-     * Extracts the DEX payload using three strategies in order:
+     * Extracts the DEX payload using multiple strategies in order:
+     * 0. Cached DEX from /data/local/tmp/ (if fresh according to stamp)
      * 1. Direct .so from nativeLibraryDir (works when .so is extracted to disk)
-     * 2. .so from inside the Faker APK ZIP via PackageManager
-     * (extractNativeLibs=false)
-     * 3. EmbeddedDex fallback (build-time constant)
+     * 2. .so from inside the Faker APK via PackageManager
+     * 3. Stale cache fallback (better than nothing)
+     *
+     * If strategy 1 or 2 succeeds, the cache is updated for future use.
      */
     private byte[] extractDexPayload(String nativeLibraryDir) {
+        // Check if we can detect a stale cache by comparing the stamp to the Faker APK
+        boolean cacheIsFresh = true;
+        try {
+            android.content.pm.ApplicationInfo fakerInfo = getFakerApplicationInfo();
+            if (fakerInfo != null && fakerInfo.sourceDir != null) {
+                long apkStamp = new java.io.File(fakerInfo.sourceDir).lastModified();
+                java.io.File stampFile = new java.io.File(DEX_CACHE_PATH + ".stamp");
+                if (stampFile.isFile()) {
+                    String existing = new java.util.Scanner(stampFile).useDelimiter("\\A").next().trim();
+                    cacheIsFresh = String.valueOf(apkStamp).equals(existing);
+                    if (!cacheIsFresh) {
+                        XposedBridge.log(tag + ": Cache stamp mismatch — Faker was updated");
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Can't verify freshness (e.g. AppsFilter blocks PM) — trust the cache
+        }
+
+        // Strategy 0: Read cached DEX (fast path, only if fresh)
+        if (cacheIsFresh) {
+            try {
+                java.io.File cached = new java.io.File(DEX_CACHE_PATH);
+                if (cached.isFile() && cached.length() > 0) {
+                    byte[] dex = readFileBytes(cached);
+                    if (dex != null && dex[0] == 'd' && dex[1] == 'e' && dex[2] == 'x') {
+                        XposedBridge.log(tag + ": [OK] DEX from cache: " + dex.length + " bytes");
+                        return dex;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
         // Strategy 1: Direct path from on-disk .so
         try {
             byte[] dex = DexExtractor.extract(nativeLibraryDir);
             if (dex != null && dex.length > 0) {
                 XposedBridge.log(tag + ": [OK] DEX from dir: " + dex.length + " bytes");
+                updateCache(dex);
                 return dex;
             }
         } catch (Throwable ignored) {
@@ -176,27 +263,70 @@ final class FakerPatches {
                 byte[] dex = DexExtractor.extract(fakerInfo.nativeLibraryDir);
                 if (dex != null && dex.length > 0) {
                     XposedBridge.log(tag + ": [OK] DEX from Faker lib dir: " + dex.length + " bytes");
+                    updateCache(dex);
                     return dex;
                 }
             }
         } catch (Throwable ignored) {
         }
 
-        // Strategy 2: Extract .so from inside the Faker APK (extractNativeLibs=false)
+        // Strategy 2: Extract .so from inside the Faker APK via PackageManager
         try {
             android.content.pm.ApplicationInfo fakerInfo = getFakerApplicationInfo();
             if (fakerInfo != null && fakerInfo.sourceDir != null) {
                 byte[] dex = DexExtractor.extractFromApk(fakerInfo.sourceDir);
                 if (dex != null && dex.length > 0) {
-                    XposedBridge.log(tag + ": [OK] DEX from Faker APK: " + dex.length + " bytes");
+                    XposedBridge.log(tag + ": [OK] DEX from Faker APK (PM): " + dex.length + " bytes");
+                    updateCache(dex);
                     return dex;
                 }
             }
         } catch (Throwable ignored) {
         }
 
+        // Strategy 3: Use stale cache rather than nothing
+        if (!cacheIsFresh) {
+            try {
+                java.io.File cached = new java.io.File(DEX_CACHE_PATH);
+                if (cached.isFile() && cached.length() > 0) {
+                    byte[] dex = readFileBytes(cached);
+                    if (dex != null && dex[0] == 'd' && dex[1] == 'e' && dex[2] == 'x') {
+                        XposedBridge.log(tag + ": [WARN] Using stale DEX cache: " + dex.length + " bytes");
+                        return dex;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
         XposedBridge.log(tag + ": [FAIL] All DEX extraction strategies failed");
         return null;
+    }
+
+    /** Writes DEX bytes to the cache file (best-effort). */
+    private void updateCache(byte[] dex) {
+        try {
+            java.io.File cacheFile = new java.io.File(DEX_CACHE_PATH);
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(cacheFile);
+            fos.write(dex);
+            fos.close();
+            cacheFile.setReadable(true, false);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Reads all bytes from a file. */
+    private static byte[] readFileBytes(java.io.File file) throws java.io.IOException {
+        byte[] buf = new byte[(int) file.length()];
+        java.io.FileInputStream fis = new java.io.FileInputStream(file);
+        int pos = 0;
+        while (pos < buf.length) {
+            int n = fis.read(buf, pos, buf.length - pos);
+            if (n < 0) break;
+            pos += n;
+        }
+        fis.close();
+        return (pos == buf.length) ? buf : null;
     }
 
     /**
@@ -221,6 +351,7 @@ final class FakerPatches {
             return null;
         }
     }
+
 
     private void installNativeBypass(
             final ClassLoader cl,
