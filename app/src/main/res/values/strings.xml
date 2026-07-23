@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Android Faker Unlocker</string>
+    <string name="module_description">Unlocks Android Faker beta–9–6 feature gates and stabilizes its target-app hooks.</string>
 </resources>

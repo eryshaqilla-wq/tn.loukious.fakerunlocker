@@ -9,10 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "tn.loukious.fakerunlocker"
-        minSdk = 33
+        minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -35,12 +35,17 @@ android {
     }
     buildFeatures {
     }
+    packaging {
+        resources {
+            merges += "META-INF/xposed/*"
+        }
+    }
 }
 
 base.archivesName.set("FakerUnlocker-v${android.defaultConfig.versionName}")
 
 dependencies {
-    compileOnly("com.github.deltazefiro:XposedBridge:main-SNAPSHOT")
+    compileOnly("io.github.libxposed:api:102.0.0")
     implementation(libs.androidx.core.ktx)
     implementation("org.luckypray:dexkit:2.1.0")
 }

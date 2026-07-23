@@ -1,12 +1,9 @@
 package tn.loukious.fakerunlocker;
 
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
-
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XC_MethodReplacement;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.Signature;
+import android.util.Log;
 
 import org.luckypray.dexkit.DexKitBridge;
 import org.luckypray.dexkit.query.FindClass;
@@ -18,251 +15,425 @@ import org.luckypray.dexkit.query.matchers.MethodMatcher;
 import org.luckypray.dexkit.result.ClassData;
 import org.luckypray.dexkit.result.MethodData;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Executable;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Scanner;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
+
+/**
+ * API-101 hooks for Android Faker v2.0.0-beta-9-6.
+ */
 final class FakerPatches {
 
+    private static final String FAKER_PACKAGE = "com.android1500.androidfaker";
     private static final String NATIVE_CLASS = "com.androidfaker.core.util.Native";
-    private static final String HOOK_CONFIG_CLASS = "com.androidfaker.data.repository.util.HookConfig";
-    private static final String MODULE_MAIN_CLASS = "com.android1500.androidfaker.data.loader.ModuleMain";
-    private static final String SIGNATURE_VALIDATOR_CLASS = "kotlin.ep5";
-    private static final String FALLBACK_SIGNATURE_HASH = "A925ABEC4F662D1B8FA1253C086BB0950B2EBA0A9C457151CC12A243F6A75440";
+    private static final String MODULE_MAIN_CLASS =
+            "com.android1500.androidfaker.data.loader.ModuleMain";
+
+    /*
+     * These are root-package names in the DEX. JADX displays them under the
+     * synthetic "p000" package, but that prefix is not part of the descriptor.
+     */
+    private static final String USER_STATE_CLASS = "wg6";
+    private static final String ACCOUNT_CLASS = "wg6$OooO00o";
+    private static final String SIGNATURE_VERIFIER_CLASS = "uf5";
+
+    private static final String ACCOUNT_SUMMARY_CLASS =
+            "com.androidfaker.ui.platform.component.account.model.AccountSummary";
+    private static final String HOOK_STATE_CLASS =
+            "com.android1500.androidfaker.ui.platform.feature.hook.HookState";
+    private static final String PROFILE_STATE_CLASS =
+            "com.android1500.androidfaker.ui.platform.feature.profile.ProfileState";
+
     private static final String DEX_CACHE_PATH = "/data/local/tmp/faker_spoofing_dex.bin";
+    private static final int EXPECTED_DEX_SIZE = 46416;
+    private static final String EXPECTED_DEX_SHA256 =
+            "6779812ebebaa4dcc79099a74dd3b2793d098541af0822551264a509d33befa1";
     private static final long FAR_FUTURE_EPOCH_SECONDS = 4102444800L;
 
+    private final XposedModule module;
     private final String tag;
-    private volatile boolean nativeHooked = false;
-    private volatile boolean classLoadWatcherInstalled = false;
+    private final Set<String> installedHooks = ConcurrentHashMap.newKeySet();
+    private final Set<ClassLoader> discoveredFakerLoaders =
+            Collections.synchronizedSet(new LinkedHashSet<ClassLoader>());
+    private final Set<ClassLoader> nativeHookingLoaders = ConcurrentHashMap.newKeySet();
 
-    // Discovered classloaders where Android Faker's classes live.
-    // The classLoadWatcher populates this during FindClass (inside JNI_OnLoad),
-    // and the loadLibrary0 afterHook uses it to re-hook AFTER RegisterNatives.
-    private final java.util.Set<ClassLoader> discoveredFakerLoaders = java.util.Collections
-            .synchronizedSet(new java.util.LinkedHashSet<ClassLoader>());
+    private volatile boolean classLoadWatcherInstalled;
+    private volatile boolean targetNativeMode;
+    private volatile boolean afNativeLoaded;
+    private volatile String targetNativeLibraryDir;
+    private volatile byte[] extractedDex;
 
-    FakerPatches(String tag) {
+    FakerPatches(XposedModule module, String tag) {
+        this.module = module;
         this.tag = tag;
     }
 
-    void installUiAppNativeBypass(final ClassLoader cl) {
-        installNativeBypass(cl, true, true, true, false);
+    /**
+     * The Faker UI app is allowed to load the library. Its Java native methods
+     * are intercepted immediately after RegisterNatives has completed.
+     */
+    void installUiAppNativeBypass(ClassLoader classLoader) {
+        targetNativeMode = false;
+        installClassLoadWatcher(classLoader);
+
+        hookAllNamedMethods(Runtime.class, "loadLibrary0", "Runtime.loadLibrary0 after-load",
+                new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object result = chain.proceed();
+                        if (!isAfNativeLoad(chain.getArgs())) {
+                            return result;
+                        }
+
+                        afNativeLoaded = true;
+                        info("[EVENT] af_native loaded; installing hooks after RegisterNatives");
+                        for (ClassLoader loader : collectCandidateLoaders(chain.getArgs(), classLoader)) {
+                            installUiNativeMethods(loader);
+                        }
+                        return result;
+                    }
+                });
     }
 
     /**
-     * Extracts and caches the spoofing DEX to a world-readable location so that
-     * target app processes can load it without needing PackageManager access.
-     * A sidecar stamp file records the Faker APK's lastModified time so we can
-     * detect when the cache is outdated after an app update.
+     * Target processes must not execute the beta-9-6 watchdog. The native
+     * library load is blocked, then the two Java native entrypoints are served
+     * by Xposed when the Faker module loads their declaring class.
+     */
+    void installTargetAppNativeStability(ClassLoader classLoader, String nativeLibraryDir) {
+        targetNativeMode = true;
+        targetNativeLibraryDir = nativeLibraryDir;
+        info("Installing target-app native stability hooks");
+
+        hookAllNamedMethods(Runtime.class, "loadLibrary0", "Runtime.loadLibrary0 blocker",
+                new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        if (isAfNativeLoad(chain.getArgs())) {
+                            info("[BLOCKED] System.loadLibrary(\"af_native\")");
+                            /*
+                             * loadLibrary0 carries the real caller Class/ClassLoader.
+                             * This is the deterministic AF module loader; do not rely
+                             * solely on a later ClassLoader.loadClass callback.
+                             */
+                            for (ClassLoader loader
+                                    : collectCandidateLoaders(
+                                    chain.getArgs(), classLoader)) {
+                                installTargetNativeMethods(loader);
+                            }
+                            return null;
+                        }
+                        return chain.proceed();
+                    }
+                });
+
+        installClassLoadWatcher(classLoader);
+        installTargetNativeMethods(classLoader);
+    }
+
+    /**
+     * Extracts the spoofing DEX in the Faker app while it still has direct
+     * access to its own APK. The stamp invalidates the cache after an update.
      */
     void cacheDecryptedDex(String fakerApkPath) {
         try {
-            java.io.File apkFile = new java.io.File(fakerApkPath);
+            File apkFile = new File(fakerApkPath);
             long apkStamp = apkFile.lastModified();
+            File cacheFile = new File(DEX_CACHE_PATH);
+            File stampFile = new File(DEX_CACHE_PATH + ".stamp");
 
-            // Skip re-caching if the stamp hasn't changed (same APK version)
-            java.io.File stampFile = new java.io.File(DEX_CACHE_PATH + ".stamp");
-            if (stampFile.isFile()) {
-                try {
-                    String existing = new java.util.Scanner(stampFile).useDelimiter("\\A").next().trim();
-                    if (String.valueOf(apkStamp).equals(existing)) {
-                        XposedBridge.log(tag + ": DEX cache up-to-date, skipping re-cache");
-                        return;
-                    }
-                } catch (Throwable ignored) {}
-            }
-
-            byte[] dex = DexExtractor.extractFromApk(fakerApkPath);
-            if (dex == null || dex.length == 0) {
-                XposedBridge.log(tag + ": [WARN] Could not extract DEX for caching");
+            if (stampFile.isFile()
+                    && String.valueOf(apkStamp).equals(readTextFile(stampFile))
+                    && readValidDex(cacheFile) != null) {
+                info("DEX cache is up-to-date");
                 return;
             }
 
-            // Write DEX cache
-            java.io.File cacheFile = new java.io.File(DEX_CACHE_PATH);
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(cacheFile);
-            fos.write(dex);
-            fos.close();
-            cacheFile.setReadable(true, false);
+            File cacheParent = cacheFile.getParentFile();
+            boolean cacheWritable = cacheFile.isFile()
+                    ? cacheFile.canWrite()
+                    : cacheParent != null && cacheParent.canWrite();
+            if (!cacheWritable) {
+                info("Shared DEX cache is not writable; target apps will extract "
+                        + "from the Faker module classloader");
+                return;
+            }
 
-            // Write stamp (APK lastModified)
-            java.io.FileOutputStream sfos = new java.io.FileOutputStream(stampFile);
-            sfos.write(String.valueOf(apkStamp).getBytes());
-            sfos.close();
-            stampFile.setReadable(true, false);
+            byte[] dex = DexExtractor.extractFromApk(fakerApkPath);
+            if (!isCompatibleDex(dex)) {
+                warn("Could not extract a valid DEX for caching");
+                return;
+            }
 
-            XposedBridge.log(tag + ": [OK] Cached DEX to " + DEX_CACHE_PATH
-                    + " (" + dex.length + " bytes, stamp=" + apkStamp + ")");
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [WARN] DEX cache write failed: " + t.getMessage());
+            writeWorldReadable(cacheFile, dex);
+            writeWorldReadable(stampFile,
+                    String.valueOf(apkStamp).getBytes(StandardCharsets.UTF_8));
+            info("[OK] Cached beta-9-6 DEX: " + dex.length + " bytes");
+        } catch (Throwable throwable) {
+            warn("DEX cache write failed", throwable);
         }
     }
 
     /**
-     * Prevents the native kill thread from spawning in target apps while enabling
-     * spoofing.
-     *
-     * The kill thread is spawned during doInit() (called from
-     * JNI_OnLoad/.init_array).
-     * Blocking the library load entirely prevents the kill thread AND keeps native
-     * methods unbound — allowing Xposed to hook them reliably.
-     *
-     * DEX source priority:
-     * 1. Direct .so from nativeLibraryDir (if extracted to disk)
-     * 2. .so from inside the Faker APK ZIP via PackageManager
+     * Installs exact beta-9-6 hooks first and uses DexKit only as a structural
+     * fallback. The stale beta-9-5 HookConfig boolean hooks are deliberately
+     * gone: that parameter now controls fingerprint randomization, not VIP.
      */
-    void installTargetAppNativeStability(final ClassLoader cl, final String nativeLibraryDir) {
-        XposedBridge.log(tag + ": Installing target-app native stability (block + lazy DEX extraction)");
+    boolean installDirectPatches(ClassLoader classLoader) {
+        boolean userState = hookUserStateDirect(classLoader);
+        boolean account = hookAccountDirect(classLoader);
+        boolean accountSummary = hookAccountSummaryDirect(classLoader);
+        boolean hookState = hookHookStateDirect(classLoader);
+        boolean profileState = hookProfileStateDirect(classLoader);
+        boolean signature = hookSignatureVerifierDirect(classLoader);
+        return userState
+                && account
+                && accountSummary
+                && hookState
+                && profileState
+                && signature;
+    }
 
-        // Step 1: Block af_native from loading entirely.
-        // This prevents the kill thread spawned in JNI_OnLoad AND keeps native methods
-        // unbound (no RegisterNatives), so Xposed can hook them cleanly below.
-        XposedBridge.hookAllMethods(Runtime.class, "loadLibrary0", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                String lib = null;
-                if (param.args.length == 2 && param.args[1] instanceof String)
-                    lib = (String) param.args[1];
-                else if (param.args.length == 3 && param.args[2] instanceof String)
-                    lib = (String) param.args[2];
-                if ("af_native".equals(lib)) {
-                    XposedBridge.log(tag + ": [BLOCKED] System.loadLibrary(\"af_native\") — kill thread prevention");
-                    param.setResult(null);
-                }
-            }
-        });
+    void installDexKitPatches(DexKitBridge bridge, ClassLoader classLoader) {
+        boolean userState = hookUserStateDirect(classLoader);
+        boolean account = hookAccountDirect(classLoader);
+        boolean accountSummary = hookAccountSummaryDirect(classLoader);
+        boolean hookState = hookHookStateDirect(classLoader);
+        boolean profileState = hookProfileStateDirect(classLoader);
+        boolean signature = hookSignatureVerifierDirect(classLoader);
 
-        // Step 2: Watch for NATIVE_CLASS being loaded, then extract + serve the DEX
-        // lazily.
-        //
-        // WHY LAZY: extractDexPayload() calls findFakerApkPath() which needs
-        // ActivityThread.currentActivityThread() to have a valid context. At
-        // handleLoadPackage time that context is often null, so strategy 2 silently
-        // fails. By the time loadClass fires for NATIVE_CLASS the process is far
-        // enough along that PackageManager works reliably.
-        XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", new XC_MethodHook() {
-            private volatile boolean hooksInstalled = false;
+        if (!userState) {
+            hookUserStateFallback(bridge, classLoader);
+        }
+        if (!account) {
+            hookAccountFallback(bridge, classLoader);
+        }
+        if (!accountSummary) {
+            hookAccountSummaryFallback(bridge, classLoader);
+        }
+        if (!hookState) {
+            hookHookStateFallback(bridge, classLoader);
+        }
+        if (!profileState) {
+            hookProfileStateFallback(bridge, classLoader);
+        }
+        if (!signature) {
+            hookSignatureVerifierFallback(bridge, classLoader);
+        }
+    }
 
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                if (hooksInstalled)
-                    return;
-                if (param.args == null || param.args.length == 0
-                        || !(param.args[0] instanceof String))
-                    return;
-                if (!NATIVE_CLASS.equals((String) param.args[0]))
-                    return;
-                Object loadedClass = param.getResult();
-                if (!(loadedClass instanceof Class<?>))
-                    return;
+    private void installClassLoadWatcher(final ClassLoader fallbackLoader) {
+        if (classLoadWatcherInstalled) {
+            return;
+        }
+        classLoadWatcherInstalled = true;
 
-                Class<?> nativeClass = (Class<?>) loadedClass;
-                boolean ok = false;
+        hookAllNamedMethods(ClassLoader.class, "loadClass", "ClassLoader.loadClass watcher",
+                new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object result = chain.proceed();
+                        if (!(result instanceof Class<?> loadedClass)
+                                || chain.getArgs().isEmpty()
+                                || !(chain.getArg(0) instanceof String className)
+                                || (!NATIVE_CLASS.equals(className)
+                                && !MODULE_MAIN_CLASS.equals(className))) {
+                            return result;
+                        }
 
-                // Hook doInit(String) → always return true (bypasses anti-tamper check)
-                try {
-                    XposedHelpers.findAndHookMethod(nativeClass, "doInit", String.class,
-                            XC_MethodReplacement.returnConstant(true));
-                    XposedBridge.log(tag + ": [OK] Native.doInit → true");
-                    ok = true;
-                } catch (Throwable t) {
-                    XposedBridge.log(tag + ": [FAIL] doInit hook: " + t.getMessage());
-                }
+                        ClassLoader loader = loadedClass.getClassLoader();
+                        if (loader == null) {
+                            loader = fallbackLoader;
+                        }
+                        if (loader != null && discoveredFakerLoaders.add(loader)) {
+                            info("[DISCOVERY] " + className + " on " + describeLoader(loader));
+                        }
 
-                // Lazy extraction — deferred to here so ActivityThread/PM is available.
-                // nativeLibraryDir is the target app's dir (wrong for libaf_native.so),
-                // but extractDexPayload will also try the Faker app via PackageManager
-                // (strategy 2) and the embedded fallback (strategy 3).
-                final byte[] dexPayload = extractDexPayload(nativeLibraryDir);
-                XposedBridge.log(tag + ": [Lazy] DEX payload: "
-                        + (dexPayload != null ? dexPayload.length + " bytes" : "null — all strategies failed"));
-
-                if (dexPayload != null && dexPayload.length > 0) {
-                    try {
-                        XposedHelpers.findAndHookMethod(nativeClass, "getDex",
-                                new XC_MethodReplacement() {
-                                    @Override
-                                    protected Object replaceHookedMethod(MethodHookParam p) {
-                                        XposedBridge.log(tag + ": [SERVED] getDex() → "
-                                                + dexPayload.length + " bytes");
-                                        return dexPayload;
-                                    }
-                                });
-                        XposedBridge.log(tag + ": [OK] Native.getDex → " + dexPayload.length + " bytes");
-                        ok = true;
-                    } catch (Throwable t) {
-                        XposedBridge.log(tag + ": [FAIL] getDex hook: " + t.getMessage());
+                        if (NATIVE_CLASS.equals(className)) {
+                            if (targetNativeMode) {
+                                installTargetNativeMethods(loader);
+                            } else if (afNativeLoaded) {
+                                installUiNativeMethods(loader);
+                            }
+                        }
+                        return result;
                     }
-                } else {
-                    XposedBridge.log(tag + ": [FAIL] getDex: all extraction strategies returned null");
-                }
+                });
+    }
 
-                if (ok)
-                    hooksInstalled = true;
+    private Set<ClassLoader> collectCandidateLoaders(
+            List<Object> runtimeArgs, ClassLoader fallbackLoader) {
+        LinkedHashSet<ClassLoader> loaders = new LinkedHashSet<>();
+        synchronized (discoveredFakerLoaders) {
+            loaders.addAll(discoveredFakerLoaders);
+        }
+        for (Object argument : runtimeArgs) {
+            if (argument instanceof ClassLoader loader) {
+                loaders.add(loader);
+            } else if (argument instanceof Class<?> clazz && clazz.getClassLoader() != null) {
+                loaders.add(clazz.getClassLoader());
             }
-        });
+        }
+        if (fallbackLoader != null) {
+            loaders.add(fallbackLoader);
+        }
+        ClassLoader ownLoader = FakerPatches.class.getClassLoader();
+        if (ownLoader != null) {
+            loaders.add(ownLoader);
+        }
+        return loaders;
+    }
+
+    private void installUiNativeMethods(ClassLoader loader) {
+        if (loader == null || !nativeHookingLoaders.add(loader)) {
+            return;
+        }
+        try {
+            hookNativeDoInit(loader);
+            hookNativeGetDex(loader, new byte[0], "Native.getDex UI bypass");
+        } finally {
+            nativeHookingLoaders.remove(loader);
+        }
+    }
+
+    private void installTargetNativeMethods(ClassLoader loader) {
+        if (loader == null || !nativeHookingLoaders.add(loader)) {
+            return;
+        }
+        try {
+            hookNativeDoInit(loader);
+            byte[] dex = getOrExtractDex(loader);
+            if (isCompatibleDex(dex)) {
+                hookNativeGetDex(loader, dex, "Native.getDex extracted payload");
+            } else {
+                warn("Native.getDex was not hooked because no valid DEX was available");
+            }
+        } finally {
+            nativeHookingLoaders.remove(loader);
+        }
+    }
+
+    private boolean hookNativeDoInit(ClassLoader loader) {
+        try {
+            Class<?> nativeClass = Class.forName(NATIVE_CLASS, false, loader);
+            Method method = nativeClass.getDeclaredMethod("doInit", String.class);
+            return hookConstant(method, Boolean.TRUE, "Native.doInit -> true");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean hookNativeGetDex(
+            ClassLoader loader, final byte[] payload, String description) {
+        try {
+            Class<?> nativeClass = Class.forName(NATIVE_CLASS, false, loader);
+            Method method = nativeClass.getDeclaredMethod("getDex");
+            return hookOnce(method, description, new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) {
+                    return payload.clone();
+                }
+            });
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private byte[] getOrExtractDex(ClassLoader fakerClassLoader) {
+        byte[] cachedResult = extractedDex;
+        if (cachedResult != null) {
+            return cachedResult;
+        }
+
+        synchronized (this) {
+            if (extractedDex != null) {
+                return extractedDex;
+            }
+            extractedDex = extractDexPayload(targetNativeLibraryDir, fakerClassLoader);
+            return extractedDex;
+        }
     }
 
     /**
-     * Extracts the DEX payload using multiple strategies in order:
-     * 0. Cached DEX from /data/local/tmp/ (if fresh according to stamp)
-     * 1. Direct .so from nativeLibraryDir (works when .so is extracted to disk)
-     * 2. .so from inside the Faker APK via PackageManager
-     * 3. Stale cache fallback (better than nothing)
-     *
-     * If strategy 1 or 2 succeeds, the cache is updated for future use.
+     * DEX source priority:
+     * Faker module classloader, fresh cache, native-library directory, package
+     * manager, stale cache. The classloader path comes first so a beta-9-5
+     * cache cannot survive unnoticed after upgrading to beta-9-6.
      */
-    private byte[] extractDexPayload(String nativeLibraryDir) {
-        // Check if we can detect a stale cache by comparing the stamp to the Faker APK
+    private byte[] extractDexPayload(
+            String nativeLibraryDir, ClassLoader fakerClassLoader) {
         boolean cacheIsFresh = true;
+        File cacheFile = new File(DEX_CACHE_PATH);
+        File stampFile = new File(DEX_CACHE_PATH + ".stamp");
+
         try {
-            android.content.pm.ApplicationInfo fakerInfo = getFakerApplicationInfo();
-            if (fakerInfo != null && fakerInfo.sourceDir != null) {
-                long apkStamp = new java.io.File(fakerInfo.sourceDir).lastModified();
-                java.io.File stampFile = new java.io.File(DEX_CACHE_PATH + ".stamp");
-                if (stampFile.isFile()) {
-                    String existing = new java.util.Scanner(stampFile).useDelimiter("\\A").next().trim();
-                    cacheIsFresh = String.valueOf(apkStamp).equals(existing);
-                    if (!cacheIsFresh) {
-                        XposedBridge.log(tag + ": Cache stamp mismatch — Faker was updated");
-                    }
+            ApplicationInfo fakerInfo = getFakerApplicationInfo();
+            if (fakerInfo != null && fakerInfo.sourceDir != null && stampFile.isFile()) {
+                long apkStamp = new File(fakerInfo.sourceDir).lastModified();
+                cacheIsFresh = String.valueOf(apkStamp).equals(readTextFile(stampFile));
+                if (!cacheIsFresh) {
+                    info("DEX cache stamp changed after the Faker update");
                 }
             }
         } catch (Throwable ignored) {
-            // Can't verify freshness (e.g. AppsFilter blocks PM) — trust the cache
+            // Package visibility can block this check. In that case, trust the cache.
         }
 
-        // Strategy 0: Read cached DEX (fast path, only if fresh)
+        /*
+         * In a target process, Android package-visibility filtering may hide the
+         * Faker package. Its libxposed module classloader still contains the real
+         * Faker APK path, so prefer that path over any potentially stale cache.
+         */
+        byte[] loaderDex = extractDexFromClassLoader(fakerClassLoader);
+        if (loaderDex != null) {
+            info("[OK] DEX from Faker module classloader: "
+                    + loaderDex.length + " bytes");
+            updateCache(loaderDex);
+            return loaderDex;
+        }
+
         if (cacheIsFresh) {
-            try {
-                java.io.File cached = new java.io.File(DEX_CACHE_PATH);
-                if (cached.isFile() && cached.length() > 0) {
-                    byte[] dex = readFileBytes(cached);
-                    if (dex != null && dex[0] == 'd' && dex[1] == 'e' && dex[2] == 'x') {
-                        XposedBridge.log(tag + ": [OK] DEX from cache: " + dex.length + " bytes");
-                        return dex;
-                    }
-                }
-            } catch (Throwable ignored) {
+            byte[] dex = readValidDex(cacheFile);
+            if (dex != null) {
+                info("[OK] DEX from cache: " + dex.length + " bytes");
+                return dex;
             }
         }
 
-        // Strategy 1: Direct path from on-disk .so
         try {
             byte[] dex = DexExtractor.extract(nativeLibraryDir);
-            if (dex != null && dex.length > 0) {
-                XposedBridge.log(tag + ": [OK] DEX from dir: " + dex.length + " bytes");
+            if (isCompatibleDex(dex)) {
+                info("[OK] DEX from native library directory: " + dex.length + " bytes");
                 updateCache(dex);
                 return dex;
             }
         } catch (Throwable ignored) {
         }
 
-        // Strategy 1b: Faker app's own nativeLibraryDir (when extractNativeLibs=true)
         try {
-            android.content.pm.ApplicationInfo fakerInfo = getFakerApplicationInfo();
-            if (fakerInfo != null && fakerInfo.nativeLibraryDir != null
+            ApplicationInfo fakerInfo = getFakerApplicationInfo();
+            if (fakerInfo != null
+                    && fakerInfo.nativeLibraryDir != null
                     && !fakerInfo.nativeLibraryDir.equals(nativeLibraryDir)) {
                 byte[] dex = DexExtractor.extract(fakerInfo.nativeLibraryDir);
-                if (dex != null && dex.length > 0) {
-                    XposedBridge.log(tag + ": [OK] DEX from Faker lib dir: " + dex.length + " bytes");
+                if (isCompatibleDex(dex)) {
+                    info("[OK] DEX from Faker library directory: " + dex.length + " bytes");
                     updateCache(dex);
                     return dex;
                 }
@@ -270,13 +441,12 @@ final class FakerPatches {
         } catch (Throwable ignored) {
         }
 
-        // Strategy 2: Extract .so from inside the Faker APK via PackageManager
         try {
-            android.content.pm.ApplicationInfo fakerInfo = getFakerApplicationInfo();
+            ApplicationInfo fakerInfo = getFakerApplicationInfo();
             if (fakerInfo != null && fakerInfo.sourceDir != null) {
                 byte[] dex = DexExtractor.extractFromApk(fakerInfo.sourceDir);
-                if (dex != null && dex.length > 0) {
-                    XposedBridge.log(tag + ": [OK] DEX from Faker APK (PM): " + dex.length + " bytes");
+                if (isCompatibleDex(dex)) {
+                    info("[OK] DEX from Faker APK: " + dex.length + " bytes");
                     updateCache(dex);
                     return dex;
                 }
@@ -284,337 +454,194 @@ final class FakerPatches {
         } catch (Throwable ignored) {
         }
 
-        // Strategy 3: Use stale cache rather than nothing
         if (!cacheIsFresh) {
+            byte[] dex = readValidDex(cacheFile);
+            if (dex != null) {
+                warn("Using stale DEX cache: " + dex.length + " bytes");
+                return dex;
+            }
+        }
+
+        warn("All DEX extraction strategies failed");
+        return null;
+    }
+
+    private byte[] extractDexFromClassLoader(ClassLoader classLoader) {
+        for (String path : findClassLoaderPaths(classLoader)) {
             try {
-                java.io.File cached = new java.io.File(DEX_CACHE_PATH);
-                if (cached.isFile() && cached.length() > 0) {
-                    byte[] dex = readFileBytes(cached);
-                    if (dex != null && dex[0] == 'd' && dex[1] == 'e' && dex[2] == 'x') {
-                        XposedBridge.log(tag + ": [WARN] Using stale DEX cache: " + dex.length + " bytes");
-                        return dex;
-                    }
+                File file = new File(path);
+                byte[] dex = file.isDirectory()
+                        ? DexExtractor.extract(file.getAbsolutePath())
+                        : DexExtractor.extractFromApk(file.getAbsolutePath());
+                if (isCompatibleDex(dex)) {
+                    return dex;
                 }
             } catch (Throwable ignored) {
             }
         }
-
-        XposedBridge.log(tag + ": [FAIL] All DEX extraction strategies failed");
         return null;
     }
 
-    /** Writes DEX bytes to the cache file (best-effort). */
-    private void updateCache(byte[] dex) {
-        try {
-            java.io.File cacheFile = new java.io.File(DEX_CACHE_PATH);
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(cacheFile);
-            fos.write(dex);
-            fos.close();
-            cacheFile.setReadable(true, false);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /** Reads all bytes from a file. */
-    private static byte[] readFileBytes(java.io.File file) throws java.io.IOException {
-        byte[] buf = new byte[(int) file.length()];
-        java.io.FileInputStream fis = new java.io.FileInputStream(file);
-        int pos = 0;
-        while (pos < buf.length) {
-            int n = fis.read(buf, pos, buf.length - pos);
-            if (n < 0) break;
-            pos += n;
-        }
-        fis.close();
-        return (pos == buf.length) ? buf : null;
-    }
-
     /**
-     * Resolves Android Faker's ApplicationInfo via the system context
-     * PackageManager.
+     * Reads BaseDexClassLoader's path list when possible and falls back to its
+     * stable diagnostic string. This is deliberately best-effort because field
+     * names vary slightly between Android releases.
      */
-    private android.content.pm.ApplicationInfo getFakerApplicationInfo() {
-        try {
-            Object activityThread = Class.forName("android.app.ActivityThread")
-                    .getMethod("currentActivityThread").invoke(null);
-            if (activityThread == null)
-                return null;
-
-            android.content.Context systemContext = (android.content.Context) activityThread.getClass()
-                    .getMethod("getSystemContext").invoke(activityThread);
-            if (systemContext == null)
-                return null;
-
-            return systemContext.getPackageManager()
-                    .getApplicationInfo("com.android1500.androidfaker", 0);
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-
-    private void installNativeBypass(
-            final ClassLoader cl,
-            final boolean hookDoInit,
-            final boolean hookGetDex,
-            final boolean forceDoInitTrue,
-            final boolean installTargetSignatureGuards) {
-        XposedBridge.log(tag + ": Native bypass mode doInit=" + hookDoInit + " getDex=" + hookGetDex);
-
-        // Step 1: classLoadWatcher discovers the correct classloader(s) during
-        // FindClass.
-        // It does NOT hook doInit here (RegisterNatives would overwrite it).
-        // It only saves the classloader for later use.
-        installClassLoadWatcher(cl, installTargetSignatureGuards);
-
-        // Step 2: loadLibrary0 afterHook fires AFTER JNI_OnLoad (including
-        // RegisterNatives).
-        // At this point, we have the correct classloader(s) saved from Step 1,
-        // and we can safely hook doInit without RegisterNatives overwriting us.
-        XposedBridge.hookAllMethods(Runtime.class, "loadLibrary0", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                String lib = null;
-                if (param.args.length == 2 && param.args[1] instanceof String)
-                    lib = (String) param.args[1];
-                else if (param.args.length == 3 && param.args[2] instanceof String)
-                    lib = (String) param.args[2];
-
-                if (!"af_native".equals(lib))
-                    return;
-
-                XposedBridge.log(tag + ": [EVENT] af_native loaded — hooking AFTER RegisterNatives");
-
-                boolean hooked = false;
-
-                // Use ALL discovered classloaders (from classLoadWatcher + runtime caller +
-                // fallbacks)
-                ClassLoader runtimeLoader = resolveRuntimeCallerClassLoader(param, cl);
-                ClassLoader selfLoader = FakerPatches.class.getClassLoader();
-
-                java.util.Set<ClassLoader> allLoaders = new java.util.LinkedHashSet<>();
-                allLoaders.addAll(discoveredFakerLoaders);
-                allLoaders.add(runtimeLoader);
-                allLoaders.add(cl);
-                if (selfLoader != null)
-                    allLoaders.add(selfLoader);
-
-                for (ClassLoader loader : allLoaders) {
-                    if (installTargetSignatureGuards) {
-                        installTargetSignatureGuards(loader);
-                    }
-                    if (hookDoInit) {
-                        hooked |= hookNativeDoInit(loader, forceDoInitTrue);
-                    }
-                    if (hookGetDex) {
-                        hooked |= hookNativeGetDex(loader);
-                    }
-                }
-
-                nativeHooked = nativeHooked || hooked;
-                if (!hooked) {
-                    XposedBridge.log(tag + ": [WARN] af_native loaded but no doInit hooks installed on any loader");
-                }
-            }
-        });
-
-        // Step 3: Direct fallback — try hooking now in case the library was already
-        // loaded.
-        XposedBridge.log(tag + ": Native bypass direct hook fallback attempt");
-        boolean fallbackHooked = false;
-        if (installTargetSignatureGuards)
-            installTargetSignatureGuards(cl);
-        if (hookDoInit)
-            fallbackHooked |= hookNativeDoInit(cl, forceDoInitTrue);
-        if (hookGetDex)
-            fallbackHooked |= hookNativeGetDex(cl);
-
-        ClassLoader selfLoader = FakerPatches.class.getClassLoader();
-        if (selfLoader != null && selfLoader != cl) {
-            if (installTargetSignatureGuards)
-                installTargetSignatureGuards(selfLoader);
-            if (hookDoInit)
-                fallbackHooked |= hookNativeDoInit(selfLoader, forceDoInitTrue);
-            if (hookGetDex)
-                fallbackHooked |= hookNativeGetDex(selfLoader);
-        }
-        if (fallbackHooked)
-            nativeHooked = true;
-    }
-
-    /**
-     * Watches for Android Faker's classes being loaded and saves their
-     * classloaders.
-     * Does NOT hook doInit here — RegisterNatives in JNI_OnLoad would overwrite it.
-     */
-    private void installClassLoadWatcher(final ClassLoader cl, final boolean installTargetSignatureGuards) {
-        if (classLoadWatcherInstalled)
-            return;
-        classLoadWatcherInstalled = true;
-
-        XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                if (param.args == null || param.args.length == 0 || !(param.args[0] instanceof String))
-                    return;
-                String className = (String) param.args[0];
-                if (!NATIVE_CLASS.equals(className) && !MODULE_MAIN_CLASS.equals(className))
-                    return;
-
-                Object loadedClass = param.getResult();
-                if (!(loadedClass instanceof Class<?>))
-                    return;
-
-                ClassLoader loader = ((Class<?>) loadedClass).getClassLoader();
-                if (loader != null && discoveredFakerLoaders.add(loader)) {
-                    XposedBridge.log(tag + ": [DISCOVERY] Found " + className + " on classloader " +
-                            loader.getClass().getSimpleName() + "@"
-                            + Integer.toHexString(System.identityHashCode(loader)));
-                }
-            }
-        });
-    }
-
-    void installDexKitPatches(DexKitBridge bridge, ClassLoader cl) {
-        hookIsVip(bridge, cl);
-        hookVipStatusAndDueDate(bridge, cl);
-        hookRandomizeVipParam(bridge, cl);
-        hookApplyModelVipParam(bridge, cl);
-        hookHookStateIsVipUser(bridge, cl);
-        hookProfileStateIsVipUser(bridge, cl);
-        hookUserInfo(bridge, cl);
-        hookSignatureVerificationDirectly(cl);
-    }
-
-    private boolean hookNativeDoInit(ClassLoader cl, boolean forceTrue) {
-        try {
-            XposedHelpers.findAndHookMethod(NATIVE_CLASS, cl, "doInit", String.class,
-                    XC_MethodReplacement.returnConstant(true));
-            XposedBridge.log(tag + ": [OK] Native.doInit -> true");
-            return true;
-        } catch (Throwable t) {
-            // Expected to fail on classloaders that don't have the Native class
-            return false;
-        }
-    }
-
-    private boolean hookNativeGetDex(ClassLoader cl) {
-        try {
-            XposedHelpers.findAndHookMethod(NATIVE_CLASS, cl, "getDex",
-                    XC_MethodReplacement.returnConstant(new byte[0]));
-            XposedBridge.log(tag + ": [OK] Native.getDex -> empty bytes");
-            return true;
-        } catch (Throwable t) {
-            // Expected to fail on classloaders that don't have the Native class
-            return false;
-        }
-    }
-
-    private void installTargetSignatureGuards(ClassLoader cl) {
-
-        try {
-            XposedHelpers.findAndHookMethod(
-                    SIGNATURE_VALIDATOR_CLASS,
-                    cl,
-                    "m6229d",
-                    android.content.Context.class,
-                    XC_MethodReplacement.returnConstant(true));
-            XposedBridge.log(tag + ": [OK] ep5.m6229d(Context) -> true (signature validator bypass)");
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] Signature validator hook failed: " + t.getMessage());
-        }
-
-        try {
-            XposedHelpers.findAndHookMethod(
-                    MODULE_MAIN_CLASS,
-                    cl,
-                    "getFlag",
-                    android.content.Context.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            String flag = param.getResult() instanceof String ? (String) param.getResult() : null;
-                            if (!isLikelySha256Hex(flag)) {
-                                param.setResult(FALLBACK_SIGNATURE_HASH);
-                                XposedBridge.log(tag + ": [OK] ModuleMain.getFlag(Context) -> fallback hash");
+    private static Set<String> findClassLoaderPaths(ClassLoader classLoader) {
+        LinkedHashSet<String> paths = new LinkedHashSet<>();
+        ClassLoader current = classLoader;
+        for (int depth = 0; current != null && depth < 8; depth++) {
+            try {
+                Object pathList = readNamedField(current, "pathList");
+                Object dexElements = readNamedField(pathList, "dexElements");
+                if (dexElements instanceof Object[] elements) {
+                    for (Object element : elements) {
+                        addPathValue(paths, readNamedField(element, "path"));
+                        addPathValue(paths, readNamedField(element, "zip"));
+                        Object dexFile = readNamedField(element, "dexFile");
+                        if (dexFile != null) {
+                            try {
+                                addPathValue(paths,
+                                        dexFile.getClass().getMethod("getName").invoke(dexFile));
+                            } catch (Throwable ignored) {
                             }
                         }
-                    });
-            XposedBridge.log(tag + ": [OK] ModuleMain.getFlag sanitizer installed");
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] ModuleMain.getFlag hook failed: " + t.getMessage());
-        }
-    }
-
-    private static int getLoaderKey(ClassLoader cl) {
-        return cl == null ? 0 : System.identityHashCode(cl);
-    }
-
-    private static ClassLoader resolveRuntimeCallerClassLoader(XC_MethodHook.MethodHookParam param,
-            ClassLoader fallback) {
-        if (param.args != null && param.args.length > 0) {
-            Object loaderArg = param.args[0];
-            if (loaderArg instanceof ClassLoader) {
-                return (ClassLoader) loaderArg;
-            }
-            if (loaderArg instanceof Class<?>) {
-                ClassLoader classLoader = ((Class<?>) loaderArg).getClassLoader();
-                if (classLoader != null) {
-                    return classLoader;
+                    }
                 }
+            } catch (Throwable ignored) {
             }
+
+            String description = String.valueOf(current);
+            int searchFrom = 0;
+            while (searchFrom < description.length()) {
+                int end = description.indexOf(".apk", searchFrom);
+                if (end < 0) {
+                    break;
+                }
+                end += 4;
+                int start = description.lastIndexOf('"', end - 1);
+                if (start < 0) {
+                    start = description.lastIndexOf('[', end - 1);
+                }
+                if (start >= 0 && start + 1 < end) {
+                    String candidate = description.substring(start + 1, end);
+                    int prefix = candidate.lastIndexOf("zip file ");
+                    if (prefix >= 0) {
+                        candidate = candidate.substring(prefix + "zip file ".length());
+                    }
+                    paths.add(candidate);
+                }
+                searchFrom = end;
+            }
+            current = current.getParent();
         }
-        return fallback;
+        return paths;
     }
 
-    private static boolean isLikelySha256Hex(String value) {
-        if (value == null || value.length() != 64) {
+    private static Object readNamedField(Object instance, String fieldName) {
+        if (instance == null) {
+            return null;
+        }
+        for (Class<?> type = instance.getClass(); type != null; type = type.getSuperclass()) {
+            try {
+                Field field = type.getDeclaredField(fieldName);
+                field.setAccessible(true);
+                return field.get(instance);
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static void addPathValue(Set<String> paths, Object value) {
+        if (value instanceof File file) {
+            paths.add(file.getAbsolutePath());
+        } else if (value instanceof String text && !text.isEmpty()) {
+            paths.add(text);
+        }
+    }
+
+    private boolean hookUserStateDirect(ClassLoader classLoader) {
+        try {
+            Class<?> clazz = Class.forName(USER_STATE_CLASS, false, classLoader);
+            Method method = clazz.getDeclaredMethod("OooO0O0");
+            return method.getReturnType() == boolean.class
+                    && method.getParameterCount() == 0
+                    && hookConstant(method, Boolean.TRUE, "wg6.isVip -> true");
+        } catch (Throwable throwable) {
+            warn("Direct wg6 hook unavailable; trying DexKit");
             return false;
         }
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            boolean isDigit = c >= '0' && c <= '9';
-            boolean isLowerHex = c >= 'a' && c <= 'f';
-            boolean isUpperHex = c >= 'A' && c <= 'F';
-            if (!isDigit && !isLowerHex && !isUpperHex) {
-                return false;
-            }
-        }
-        return true;
     }
 
-    private void hookIsVip(DexKitBridge bridge, ClassLoader cl) {
+    private void hookUserStateFallback(DexKitBridge bridge, ClassLoader classLoader) {
         try {
-            java.util.List<MethodData> list = bridge.findMethod(FindMethod.create()
+            List<MethodData> matches = bridge.findMethod(FindMethod.create()
                     .matcher(MethodMatcher.create()
                             .returnType("boolean")
                             .paramCount(0)
                             .declaredClass(ClassMatcher.create()
                                     .fields(FieldsMatcher.create()
-                                            .add(FieldMatcher.create().type("java.lang.String"))
-                                            .add(FieldMatcher.create().type("java.util.List"))
-                                            .count(2) // Exact match for ms6 fields
-                                    ))));
-            boolean hooked = false;
-            for (MethodData md : list) {
-                Method method = md.getMethodInstance(cl);
-                if (method != null) {
-                    XposedBridge.hookMethod(method, XC_MethodReplacement.returnConstant(true));
-                    XposedBridge
-                            .log(tag + ": [OK] " + md.getClassName() + "." + md.getMethodName() + "() -> true (isVip)");
-                    hooked = true;
+                                            .add(FieldMatcher.create()
+                                                    .type("java.lang.String"))
+                                            .add(FieldMatcher.create()
+                                                    .type("java.util.ArrayList"))
+                                            .count(2)))));
+            int hooked = 0;
+            for (MethodData match : matches) {
+                Method method = match.getMethodInstance(classLoader);
+                if (method != null
+                        && hookConstant(method, Boolean.TRUE,
+                        match.getClassName() + ".isVip -> true")) {
+                    hooked++;
                 }
             }
-            if (!hooked)
-                XposedBridge.log(tag + ": [FAIL] isVip hooked 0 matches out of " + list.size());
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] isVip: " + t.getMessage());
+            logMatchCount("UserState fallback", hooked, matches.size());
+        } catch (Throwable throwable) {
+            warn("UserState DexKit fallback failed", throwable);
         }
     }
 
-    private void hookVipStatusAndDueDate(DexKitBridge bridge, ClassLoader cl) {
+    private boolean hookAccountDirect(ClassLoader classLoader) {
         try {
-            java.util.List<ClassData> list = bridge.findClass(FindClass.create()
+            return patchAccountClass(Class.forName(ACCOUNT_CLASS, false, classLoader));
+        } catch (Throwable throwable) {
+            warn("Direct wg6 account hook unavailable; trying DexKit");
+            return false;
+        }
+    }
+
+    private boolean patchAccountClass(Class<?> clazz) {
+        boolean hooked = false;
+        for (Constructor<?> constructor : clazz.getDeclaredConstructors()) {
+            Class<?>[] types = constructor.getParameterTypes();
+            if (types.length != 5
+                    || types[0] != String.class
+                    || types[1] != int.class
+                    || types[2] != String.class
+                    || types[3] != boolean.class
+                    || types[4] != long.class) {
+                continue;
+            }
+            hooked |= hookOnce(constructor, clazz.getName() + " VIP constructor",
+                    new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object[] args = chain.getArgs().toArray();
+                            args[1] = 1;
+                            args[4] = FAR_FUTURE_EPOCH_SECONDS;
+                            return chain.proceed(args);
+                        }
+                    });
+        }
+        return hooked;
+    }
+
+    private void hookAccountFallback(DexKitBridge bridge, ClassLoader classLoader) {
+        try {
+            List<ClassData> matches = bridge.findClass(FindClass.create()
                     .matcher(ClassMatcher.create()
                             .fields(FieldsMatcher.create()
                                     .add(FieldMatcher.create().type("java.lang.String"))
@@ -622,208 +649,422 @@ final class FakerPatches {
                                     .add(FieldMatcher.create().type("boolean"))
                                     .add(FieldMatcher.create().type("int"))
                                     .add(FieldMatcher.create().type("long"))
-                                    .count(5) // Exact match for ms6$a fields
-                            )));
-            for (ClassData cd : list) {
-                Class<?> clazz = cd.getInstance(cl);
-                for (Method m : clazz.getDeclaredMethods()) {
-                    if (m.getReturnType() == int.class && m.getParameterCount() == 0
-                            && !m.getName().equals("hashCode")) {
-                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(1));
-                        XposedBridge.log(tag + ": [OK] " + cd.getName() + "." + m.getName() + "() -> 1 (vipStatus)");
-                    } else if (m.getReturnType() == long.class && m.getParameterCount() == 0) {
-                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(FAR_FUTURE_EPOCH_SECONDS));
-                        XposedBridge
-                                .log(tag + ": [OK] " + cd.getName() + "." + m.getName() + "() -> 2100 (vipDueDate)");
-                    }
+                                    .count(5))));
+            int hooked = 0;
+            for (ClassData match : matches) {
+                if (patchAccountClass(match.getInstance(classLoader))) {
+                    hooked++;
                 }
             }
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] vipStatusAndDueDate: " + t.getMessage());
+            logMatchCount("Account fallback", hooked, matches.size());
+        } catch (Throwable throwable) {
+            warn("Account DexKit fallback failed", throwable);
         }
     }
 
-    private void hookRandomizeVipParam(DexKitBridge bridge, ClassLoader cl) {
+    private boolean hookAccountSummaryDirect(ClassLoader classLoader) {
         try {
-            java.util.List<MethodData> list = bridge.findMethod(FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                            .returnType(HOOK_CONFIG_CLASS)
-                            .paramTypes(HOOK_CONFIG_CLASS, "boolean")));
-            for (MethodData md : list) {
-                Method method = md.getMethodInstance(cl);
-                XposedBridge.hookMethod(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        param.args[1] = true;
-                    }
-                });
-                XposedBridge.log(tag + ": [OK] " + md.getClassName() + "." + md.getMethodName()
-                        + "() -> isVipUser forced true (randomize)");
+            return patchAccountSummaryClass(
+                    Class.forName(ACCOUNT_SUMMARY_CLASS, false, classLoader));
+        } catch (Throwable throwable) {
+            warn("Direct AccountSummary hook unavailable; trying DexKit");
+            return false;
+        }
+    }
+
+    private boolean patchAccountSummaryClass(Class<?> clazz) {
+        boolean hooked = false;
+        for (Constructor<?> constructor : clazz.getDeclaredConstructors()) {
+            Class<?>[] types = constructor.getParameterTypes();
+            if (types.length != 6
+                    || types[0] != String.class
+                    || types[1] != String.class
+                    || types[2] != int.class
+                    || types[3] != boolean.class
+                    || types[4] != boolean.class
+                    || types[5] != long.class) {
+                continue;
             }
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] randomize: " + t.getMessage());
-        }
-    }
-
-    private void hookApplyModelVipParam(DexKitBridge bridge, ClassLoader cl) {
-        try {
-            java.util.List<MethodData> list = bridge.findMethod(FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                            .returnType(HOOK_CONFIG_CLASS)
-                            .paramCount(4)));
-            for (MethodData md : list) {
-                Method m = md.getMethodInstance(cl);
-                Class<?>[] pTypes = m.getParameterTypes();
-                // Ensure the signature matches (HookConfig, Model, String, boolean)
-                if (pTypes[0].getName().equals(HOOK_CONFIG_CLASS) && pTypes[2] == String.class
-                        && pTypes[3] == boolean.class) {
-                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+            hooked |= hookOnce(constructor, clazz.getName() + " VIP constructor",
+                    new XposedInterface.Hooker() {
                         @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            param.args[3] = true;
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object[] args = chain.getArgs().toArray();
+                            args[2] = 1;
+                            args[5] = FAR_FUTURE_EPOCH_SECONDS;
+                            return chain.proceed(args);
                         }
                     });
-                    XposedBridge.log(tag + ": [OK] " + md.getClassName() + "." + md.getMethodName()
-                            + "() -> isVipUser forced true (applyModel)");
-                }
-            }
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] applyModel: " + t.getMessage());
         }
+        return hooked;
     }
 
-    private void hookHookStateIsVipUser(DexKitBridge bridge, ClassLoader cl) {
+    private void hookAccountSummaryFallback(DexKitBridge bridge, ClassLoader classLoader) {
         try {
-            java.util.List<ClassData> list = bridge.findClass(FindClass.create()
+            List<ClassData> matches = bridge.findClass(FindClass.create()
                     .matcher(ClassMatcher.create()
-                            .usingStrings("isVipUser", "hookData", "simSlotCount", "exportDialogVisible")));
-            boolean hooked = false;
-            for (ClassData cd : list) {
-                Class<?> clazz = cd.getInstance(cl);
-                for (Method m : clazz.getDeclaredMethods()) {
-                    if (m.getReturnType() == java.lang.Boolean.class && m.getParameterCount() == 0) {
-                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Boolean.TRUE));
-                        XposedBridge.log(tag + ": [OK] " + cd.getName() + "." + m.getName()
-                                + "() -> TRUE (HookState.isVipUser)");
-                        hooked = true;
-                    }
+                            .fields(FieldsMatcher.create()
+                                    .add(FieldMatcher.create().type("java.lang.String"))
+                                    .add(FieldMatcher.create().type("java.lang.String"))
+                                    .add(FieldMatcher.create().type("int"))
+                                    .add(FieldMatcher.create().type("long"))
+                                    .add(FieldMatcher.create().type("boolean"))
+                                    .add(FieldMatcher.create().type("boolean"))
+                                    .add(FieldMatcher.create()
+                                            .type("android.os.Parcelable$Creator")))));
+            int hooked = 0;
+            for (ClassData match : matches) {
+                if (patchAccountSummaryClass(match.getInstance(classLoader))) {
+                    hooked++;
                 }
             }
-            if (!hooked)
-                XposedBridge.log(tag + ": [FAIL] HookState.isVipUser: 0 matches");
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] HookState.isVipUser: " + t.getMessage());
+            logMatchCount("AccountSummary fallback", hooked, matches.size());
+        } catch (Throwable throwable) {
+            warn("AccountSummary DexKit fallback failed", throwable);
         }
     }
 
-    private void hookProfileStateIsVipUser(DexKitBridge bridge, ClassLoader cl) {
+    private boolean hookHookStateDirect(ClassLoader classLoader) {
         try {
-            // Find class exactly with these field types to completely bypass string
-            // obfuscation
-            java.util.List<ClassData> list = bridge.findClass(FindClass.create()
+            return patchHookStateClass(Class.forName(HOOK_STATE_CLASS, false, classLoader));
+        } catch (Throwable throwable) {
+            warn("Direct HookState hook unavailable; trying DexKit");
+            return false;
+        }
+    }
+
+    private boolean patchHookStateClass(Class<?> clazz) {
+        boolean getterHooked = false;
+        boolean constructorHooked = false;
+        for (Method method : clazz.getDeclaredMethods()) {
+            if (method.getParameterCount() == 0
+                    && method.getReturnType() == Boolean.class) {
+                getterHooked |= hookConstant(method, Boolean.TRUE,
+                        clazz.getName() + "." + method.getName() + " -> TRUE");
+            }
+        }
+        for (Constructor<?> constructor : clazz.getDeclaredConstructors()) {
+            Class<?>[] types = constructor.getParameterTypes();
+            if (types.length <= 21 || types[21] != Boolean.class) {
+                continue;
+            }
+            constructorHooked |= hookOnce(constructor, clazz.getName() + " VIP constructor",
+                    new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object[] args = chain.getArgs().toArray();
+                            args[21] = Boolean.TRUE;
+                            return chain.proceed(args);
+                        }
+                    });
+        }
+        return getterHooked && constructorHooked;
+    }
+
+    private void hookHookStateFallback(DexKitBridge bridge, ClassLoader classLoader) {
+        try {
+            List<ClassData> matches = bridge.findClass(FindClass.create()
+                    .matcher(ClassMatcher.create()
+                            .usingStrings("isVipUser", "hookData",
+                                    "simSlotCount", "exportDialogVisible")));
+            int hooked = 0;
+            for (ClassData match : matches) {
+                if (patchHookStateClass(match.getInstance(classLoader))) {
+                    hooked++;
+                }
+            }
+            logMatchCount("HookState fallback", hooked, matches.size());
+        } catch (Throwable throwable) {
+            warn("HookState DexKit fallback failed", throwable);
+        }
+    }
+
+    private boolean hookProfileStateDirect(ClassLoader classLoader) {
+        try {
+            return patchProfileStateClass(
+                    Class.forName(PROFILE_STATE_CLASS, false, classLoader));
+        } catch (Throwable throwable) {
+            warn("Direct ProfileState hook unavailable; trying DexKit");
+            return false;
+        }
+    }
+
+    private boolean patchProfileStateClass(Class<?> clazz) {
+        boolean hooked = false;
+        for (Constructor<?> constructor : clazz.getDeclaredConstructors()) {
+            Class<?>[] types = constructor.getParameterTypes();
+            if (types.length != 5
+                    || !Set.class.isAssignableFrom(types[0])
+                    || !List.class.isAssignableFrom(types[1])
+                    || types[2] != boolean.class
+                    || types[4] != Boolean.class) {
+                continue;
+            }
+            hooked |= hookOnce(constructor, clazz.getName() + " VIP constructor",
+                    new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object[] args = chain.getArgs().toArray();
+                            args[4] = Boolean.TRUE;
+                            return chain.proceed(args);
+                        }
+                    });
+        }
+        return hooked;
+    }
+
+    private void hookProfileStateFallback(DexKitBridge bridge, ClassLoader classLoader) {
+        try {
+            List<ClassData> matches = bridge.findClass(FindClass.create()
                     .matcher(ClassMatcher.create()
                             .fields(FieldsMatcher.create()
                                     .add(FieldMatcher.create().type("java.util.Set"))
-                                    .add(FieldMatcher.create().type("java.util.Map"))
-                                    .add(FieldMatcher.create().type("java.lang.String"))
+                                    .add(FieldMatcher.create().type("java.util.List"))
                                     .add(FieldMatcher.create().type("boolean"))
                                     .add(FieldMatcher.create().type("java.lang.Boolean"))
-                                    .count(6) // 6 fields total in ProfileState (fr4)
-                            )));
-            boolean hooked = false;
-            for (ClassData cd : list) {
-                Class<?> clazz = cd.getInstance(cl);
-                for (Method m : clazz.getDeclaredMethods()) {
-                    if (m.getReturnType() == java.lang.Boolean.class && m.getParameterCount() == 0) {
-                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Boolean.TRUE));
-                        XposedBridge.log(tag + ": [OK] " + cd.getName() + "." + m.getName()
-                                + "() -> TRUE (ProfileState.isVipUser)");
-                        hooked = true;
-                    }
+                                    .count(5))));
+            int hooked = 0;
+            for (ClassData match : matches) {
+                if (patchProfileStateClass(match.getInstance(classLoader))) {
+                    hooked++;
                 }
             }
-            if (!hooked)
-                XposedBridge.log(tag + ": [FAIL] ProfileState.isVipUser hooked 0 matches");
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] ProfileState.isVipUser: " + t.getMessage());
+            logMatchCount("ProfileState fallback", hooked, matches.size());
+        } catch (Throwable throwable) {
+            warn("ProfileState DexKit fallback failed", throwable);
         }
     }
 
-    private void hookUserInfo(DexKitBridge bridge, ClassLoader cl) {
+    private boolean hookSignatureVerifierDirect(ClassLoader classLoader) {
         try {
-            java.util.List<ClassData> list = bridge.findClass(FindClass.create()
-                    .matcher(ClassMatcher.create()
-                            .fields(FieldsMatcher.create()
-                                    .add(FieldMatcher.create().type("java.lang.String"))
-                                    .add(FieldMatcher.create().type("int"))
-                                    .add(FieldMatcher.create().type("long"))
-                                    .add(FieldMatcher.create().type("boolean"))
-                                    .add(FieldMatcher.create().type("android.os.Parcelable$Creator")))));
-            boolean hooked = false;
-            for (ClassData cd : list) {
-                Class<?> clazz = cd.getInstance(cl);
-                // Hook getters just in case UI relies on them
-                for (Method m : clazz.getDeclaredMethods()) {
-                    if (m.getReturnType() == int.class && m.getParameterCount() == 0
-                            && !m.getName().equals("describeContents") && !m.getName().equals("hashCode")) {
-                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(1));
-                        XposedBridge.log(
-                                tag + ": [OK] " + cd.getName() + "." + m.getName() + "() -> 1 (UserInfo vipStatus)");
-                        hooked = true;
-                    } else if (m.getReturnType() == long.class && m.getParameterCount() == 0) {
-                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(FAR_FUTURE_EPOCH_SECONDS));
-                        XposedBridge.log(
-                                tag + ": [OK] " + cd.getName() + "." + m.getName() + "() -> 2100 (UserInfo dueDate)");
-                    }
-                }
-
-                // CRITICAL IPC BYPASS: Override constructor arguments so the actual heap fields
-                // are 1!
-                // This guarantees writeToParcel() sends the correct data over Binder to Target
-                // Apps.
-                for (java.lang.reflect.Constructor<?> c : clazz.getDeclaredConstructors()) {
-                    if (c.getParameterCount() == 6) {
-                        XposedBridge.hookMethod(c, new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                if (param.args.length >= 4) {
-                                    param.args[2] = 1; // int vipStatus
-                                    param.args[3] = FAR_FUTURE_EPOCH_SECONDS; // long dueDate
-                                }
-                            }
-                        });
-                        XposedBridge.log(tag + ": [OK] " + cd.getName() + " Constructor args hijacked for Binder IPC");
-                        hooked = true;
-                    }
-                }
-            }
-            if (!hooked)
-                XposedBridge.log(tag + ": [FAIL] UserInfo hooked 0 matches");
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] UserInfo: " + t.getMessage());
+            return patchSignatureVerifierClass(
+                    Class.forName(SIGNATURE_VERIFIER_CLASS, false, classLoader));
+        } catch (Throwable throwable) {
+            warn("Direct uf5 signature hook unavailable; trying DexKit");
+            return false;
         }
     }
 
-    private void hookSignatureVerificationDirectly(ClassLoader cl) {
-        try {
-            // Backup generic Android signature bypass instead of relying on app's
-            // string-obfuscated verify method
-            XposedHelpers.findAndHookMethod(
-                    "android.app.ApplicationPackageManager", cl, "getPackageInfo",
-                    String.class, int.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            android.content.pm.PackageInfo info = (android.content.pm.PackageInfo) param.getResult();
-                            if (info != null && info.signatures != null && info.signatures.length > 0) {
-                                // Since we already bypass Anti-tamper native init, let's leave this blank
-                                // unless needed
-                                // Natively doing true to doInit bypasses the app's internal check anyway
-                            }
-                        }
-                    });
-        } catch (Throwable t) {
-            XposedBridge.log(tag + ": [FAIL] getPackageInfo signature fallback hook failed: " + t.getMessage());
+    private boolean patchSignatureVerifierClass(Class<?> clazz) {
+        boolean signatureArrayHooked = false;
+        boolean appVerifierHooked = false;
+        for (Method method : clazz.getDeclaredMethods()) {
+            Class<?>[] parameters = method.getParameterTypes();
+            if (method.getReturnType() != boolean.class || parameters.length != 1) {
+                continue;
+            }
+
+            Class<?> parameter = parameters[0];
+            boolean signatureArray = parameter.isArray()
+                    && parameter.getComponentType() == Signature.class;
+            boolean appVerifier =
+                    "com.android1500.androidfaker.App".equals(parameter.getName());
+            if (signatureArray || appVerifier) {
+                boolean hooked = hookConstant(method, Boolean.TRUE,
+                        clazz.getName() + "." + method.getName()
+                                + " signature verifier -> true");
+                signatureArrayHooked |= signatureArray && hooked;
+                appVerifierHooked |= appVerifier && hooked;
+            }
         }
+        return signatureArrayHooked && appVerifierHooked;
+    }
+
+    private void hookSignatureVerifierFallback(
+            DexKitBridge bridge, ClassLoader classLoader) {
+        try {
+            List<ClassData> matches = bridge.findClass(FindClass.create()
+                    .matcher(ClassMatcher.create().usingStrings("SHA-256")));
+            int hooked = 0;
+            for (ClassData match : matches) {
+                if (patchSignatureVerifierClass(match.getInstance(classLoader))) {
+                    hooked++;
+                }
+            }
+            logMatchCount("Signature verifier fallback", hooked, matches.size());
+        } catch (Throwable throwable) {
+            warn("Signature verifier DexKit fallback failed", throwable);
+        }
+    }
+
+    private boolean hookConstant(Executable executable, final Object value, String description) {
+        return hookOnce(executable, description, new XposedInterface.Hooker() {
+            @Override
+            public Object intercept(XposedInterface.Chain chain) {
+                return value;
+            }
+        });
+    }
+
+    private int hookAllNamedMethods(
+            Class<?> clazz,
+            String methodName,
+            String description,
+            XposedInterface.Hooker hooker) {
+        int hooked = 0;
+        for (Method method : clazz.getDeclaredMethods()) {
+            if (methodName.equals(method.getName())
+                    && hookOnce(method, description, hooker)) {
+                hooked++;
+            }
+        }
+        if (hooked == 0) {
+            warn("No methods hooked for " + clazz.getName() + "." + methodName);
+        }
+        return hooked;
+    }
+
+    private boolean hookOnce(
+            Executable executable, String description, XposedInterface.Hooker hooker) {
+        String key = System.identityHashCode(executable.getDeclaringClass().getClassLoader())
+                + ":" + executable.toGenericString();
+        if (!installedHooks.add(key)) {
+            return true;
+        }
+        try {
+            module.hook(executable).intercept(hooker);
+            info("[OK] " + description + " [" + executable.toGenericString() + "]");
+            return true;
+        } catch (Throwable throwable) {
+            installedHooks.remove(key);
+            warn("Hook failed: " + description, throwable);
+            return false;
+        }
+    }
+
+    private static boolean isAfNativeLoad(List<Object> args) {
+        for (Object argument : args) {
+            if ("af_native".equals(argument)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isDex(byte[] value) {
+        return value != null
+                && value.length >= 4
+                && value[0] == 'd'
+                && value[1] == 'e'
+                && value[2] == 'x'
+                && value[3] == '\n';
+    }
+
+    private static boolean isCompatibleDex(byte[] value) {
+        if (!isDex(value) || value.length != EXPECTED_DEX_SIZE) {
+            return false;
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value);
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte item : digest) {
+                int unsigned = item & 0xff;
+                if (unsigned < 0x10) {
+                    hex.append('0');
+                }
+                hex.append(Integer.toHexString(unsigned));
+            }
+            return EXPECTED_DEX_SHA256.contentEquals(hex);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static byte[] readValidDex(File file) {
+        try {
+            if (!file.isFile() || file.length() <= 0) {
+                return null;
+            }
+            byte[] value = readFileBytes(file);
+            return isCompatibleDex(value) ? value : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void updateCache(byte[] dex) {
+        try {
+            writeWorldReadable(new File(DEX_CACHE_PATH), dex);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void writeWorldReadable(File file, byte[] value) throws IOException {
+        try (FileOutputStream output = new FileOutputStream(file)) {
+            output.write(value);
+        }
+        file.setReadable(true, false);
+    }
+
+    private static String readTextFile(File file) throws IOException {
+        try (Scanner scanner = new Scanner(file, StandardCharsets.UTF_8.name())) {
+            return scanner.useDelimiter("\\A").hasNext()
+                    ? scanner.next().trim()
+                    : "";
+        }
+    }
+
+    private static byte[] readFileBytes(File file) throws IOException {
+        if (file.length() > Integer.MAX_VALUE) {
+            throw new IOException("File too large: " + file.length());
+        }
+        byte[] buffer = new byte[(int) file.length()];
+        try (FileInputStream input = new FileInputStream(file)) {
+            int position = 0;
+            while (position < buffer.length) {
+                int count = input.read(buffer, position, buffer.length - position);
+                if (count < 0) {
+                    break;
+                }
+                position += count;
+            }
+            return position == buffer.length ? buffer : null;
+        }
+    }
+
+    private ApplicationInfo getFakerApplicationInfo() {
+        try {
+            Object activityThread = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentActivityThread")
+                    .invoke(null);
+            if (activityThread == null) {
+                return null;
+            }
+            Context systemContext = (Context) activityThread.getClass()
+                    .getMethod("getSystemContext")
+                    .invoke(activityThread);
+            if (systemContext == null) {
+                return null;
+            }
+            return systemContext.getPackageManager()
+                    .getApplicationInfo(FAKER_PACKAGE, 0);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void logMatchCount(String description, int hooked, int matches) {
+        if (hooked == 0) {
+            warn(description + ": hooked 0 of " + matches + " matches");
+        } else {
+            info(description + ": hooked " + hooked + " of " + matches + " matches");
+        }
+    }
+
+    private static String describeLoader(ClassLoader loader) {
+        return loader.getClass().getSimpleName()
+                + "@" + Integer.toHexString(System.identityHashCode(loader));
+    }
+
+    private void info(String message) {
+        module.log(Log.INFO, tag, message);
+    }
+
+    private void warn(String message) {
+        module.log(Log.WARN, tag, message);
+    }
+
+    private void warn(String message, Throwable throwable) {
+        module.log(Log.WARN, tag, message, throwable);
     }
 }
