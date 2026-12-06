@@ -1087,7 +1087,8 @@ final class FakerPatches {
                                 if ("com.termux.AF_RANDOMIZE".equals(intent.getAction())) {
                                     Object receiver = chain.getThisObject();
                                     Context ctx = (Context) args.get(0);
-                                    handleRemoteRandomize(ctx, receiver, classLoader);
+                                    String[] targetPkgs = intent.getStringArrayExtra("packages");
+                                    handleRemoteRandomize(ctx, receiver, classLoader, targetPkgs);
                                     return null;
                                 }
                             }
@@ -1144,7 +1145,7 @@ final class FakerPatches {
     }
 
     @SuppressWarnings("unchecked")
-    private void handleRemoteRandomize(Context context, Object koinComponent, ClassLoader cl) {
+    private void handleRemoteRandomize(Context context, Object koinComponent, ClassLoader cl, String[] targetPkgs) {
         try {
             Object koin = koinComponent.getClass().getMethod("getKoin").invoke(koinComponent);
             Object scopeReg = koin.getClass().getMethod("getScopeRegistry").invoke(koin);
@@ -1198,11 +1199,17 @@ final class FakerPatches {
                 return;
             }
 
+            java.util.Set<String> filterPkgs = null;
+            if (targetPkgs != null && targetPkgs.length > 0) {
+                filterPkgs = new java.util.HashSet<>(java.util.Arrays.asList(targetPkgs));
+            }
+
             java.util.Random rng = new java.util.Random();
             String lastSummary = "";
             String lastDetail = "";
 
             for (java.util.Map.Entry<String, Object> entry : cfgMap.entrySet()) {
+                if (filterPkgs != null && !filterPkgs.contains(entry.getKey())) continue;
                 Object cfg = entry.getValue();
                 if (cfg == null) continue;
 
