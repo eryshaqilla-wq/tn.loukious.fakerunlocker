@@ -1081,12 +1081,12 @@ final class FakerPatches {
                     new XposedInterface.Hooker() {
                         @Override
                         public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                            Object[] args = chain.getArgs();
-                            if (args != null && args.length >= 2 && args[1] instanceof android.content.Intent) {
-                                android.content.Intent intent = (android.content.Intent) args[1];
+                            List<Object> args = chain.getArgs();
+                            if (args != null && args.size() >= 2 && args.get(1) instanceof android.content.Intent) {
+                                android.content.Intent intent = (android.content.Intent) args.get(1);
                                 if ("com.termux.AF_RANDOMIZE".equals(intent.getAction())) {
                                     Object receiver = chain.getThisObject();
-                                    Context ctx = (Context) args[0];
+                                    Context ctx = (Context) args.get(0);
                                     handleRemoteRandomize(ctx, receiver, classLoader);
                                     return null;
                                 }
