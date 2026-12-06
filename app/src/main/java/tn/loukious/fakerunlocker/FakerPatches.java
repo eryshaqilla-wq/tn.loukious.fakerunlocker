@@ -202,6 +202,7 @@ final class FakerPatches {
         boolean hookState = hookHookStateDirect(classLoader);
         boolean profileState = hookProfileStateDirect(classLoader);
         boolean signature = hookSignatureVerifierDirect(classLoader);
+        installRemoteRandomizeHook(classLoader);
         return userState
                 && account
                 && accountSummary
@@ -217,6 +218,7 @@ final class FakerPatches {
         boolean hookState = hookHookStateDirect(classLoader);
         boolean profileState = hookProfileStateDirect(classLoader);
         boolean signature = hookSignatureVerifierDirect(classLoader);
+        installRemoteRandomizeHook(classLoader);
 
         if (!userState) {
             hookUserStateFallback(bridge, classLoader);
@@ -1066,5 +1068,232 @@ final class FakerPatches {
 
     private void warn(String message, Throwable throwable) {
         module.log(Log.WARN, tag, message, throwable);
+    }
+
+    private void installRemoteRandomizeHook(final ClassLoader classLoader) {
+        if (!installedHooks.add("remote_randomize_receiver")) {
+            return;
+        }
+        try {
+            Class<?> receiverCls = Class.forName(
+                    "com.android1500.androidfaker.data.logger.LoggerReceiver", false, classLoader);
+            hookAllNamedMethods(receiverCls, "onReceive", "LoggerReceiver.onReceive",
+                    new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object[] args = chain.getArgs();
+                            if (args != null && args.length >= 2 && args[1] instanceof android.content.Intent) {
+                                android.content.Intent intent = (android.content.Intent) args[1];
+                                if ("com.termux.AF_RANDOMIZE".equals(intent.getAction())) {
+                                    Object receiver = chain.getThisObject();
+                                    Context ctx = (Context) args[0];
+                                    handleRemoteRandomize(ctx, receiver, classLoader);
+                                    return null;
+                                }
+                            }
+                            return chain.proceed();
+                        }
+                    });
+        } catch (Throwable t) {
+            warn("Failed to hook LoggerReceiver.onReceive", t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void handleRemoteRandomize(Context context, Object koinComponent, ClassLoader cl) {
+        try {
+            Object koin = koinComponent.getClass().getMethod("getKoin").invoke(koinComponent);
+            Object scopeReg = koin.getClass().getMethod("getScopeRegistry").invoke(koin);
+            Object rootScope = scopeReg.getClass().getMethod("getRootScope").invoke(scopeReg);
+
+            Class<?> jvmMapping = Class.forName("kotlin.jvm.JvmClassMappingKt", false, cl);
+            Method getKClass = jvmMapping.getMethod("getKotlinClass", Class.class);
+            Method scopeGet = null;
+            for (Method m : rootScope.getClass().getMethods()) {
+                if (m.getName().equals("get") && m.getParameterCount() == 3) {
+                    scopeGet = m;
+                    break;
+                }
+            }
+            if (scopeGet == null) {
+                warn("Scope.get not found");
+                return;
+            }
+
+            Class<?> hookRepoCls = Class.forName("lc2", false, cl);
+            Class<?> devRepoCls = Class.forName("pe1", false, cl);
+            Class<?> simRepoCls = Class.forName("s30", false, cl);
+            Class<?> qh2Cls = Class.forName("qh2", false, cl);
+            Class<?> hookConfigCls = Class.forName("com.androidfaker.data.repository.util.HookConfig", false, cl);
+
+            Object hookRepo = scopeGet.invoke(rootScope, getKClass.invoke(null, hookRepoCls), null, null);
+            Object devRepo = scopeGet.invoke(rootScope, getKClass.invoke(null, devRepoCls), null, null);
+            Object simRepo = scopeGet.invoke(rootScope, getKClass.invoke(null, simRepoCls), null, null);
+
+            Object stateFlow = hookRepoCls.getMethod("OooO0Oo").invoke(hookRepo);
+            Object mapObj = stateFlow.getClass().getMethod("getValue").invoke(stateFlow);
+            if (!(mapObj instanceof java.util.Map)) {
+                warn("HookRepo map is null");
+                return;
+            }
+            java.util.Map<String, Object> cfgMap = (java.util.Map<String, Object>) mapObj;
+            if (cfgMap.isEmpty()) {
+                warn("HookConfig map is empty");
+                return;
+            }
+
+            Method copyDefault = null;
+            for (Method m : hookConfigCls.getMethods()) {
+                if (m.getName().equals("copy$default")) {
+                    copyDefault = m;
+                    break;
+                }
+            }
+            if (copyDefault == null) {
+                warn("HookConfig.copy$default not found");
+                return;
+            }
+
+            java.util.Random rng = new java.util.Random();
+            String lastSummary = "";
+
+            for (java.util.Map.Entry<String, Object> entry : cfgMap.entrySet()) {
+                Object cfg = entry.getValue();
+                if (cfg == null) continue;
+
+                // 1) Randomize all Device IDs using qh2
+                String imei1 = (String) qh2Cls.getMethod("OooO0o0").invoke(null);
+                String imei2 = (String) qh2Cls.getMethod("OooO0o0").invoke(null);
+                String androidId = (String) qh2Cls.getMethod("OooO0oo", int.class).invoke(null, 16);
+                String wifiMac = (String) qh2Cls.getMethod("OooOO0").invoke(null);
+                String wifiSsid = "WiFi_" + qh2Cls.getMethod("OooO0oo", int.class).invoke(null, 6);
+                String wifiBssid = (String) qh2Cls.getMethod("OooOO0").invoke(null);
+                String btMac = (String) qh2Cls.getMethod("OooOO0").invoke(null);
+                String simSub = (String) qh2Cls.getMethod("OooO0oO", int.class).invoke(null, 15);
+                String simSer = (String) qh2Cls.getMethod("OooO0oO", int.class).invoke(null, 20);
+                String mobNo = (String) qh2Cls.getMethod("OooO0o").invoke(null);
+                String hwSer = (String) qh2Cls.getMethod("OooOO0O").invoke(null);
+                String adsId = (String) qh2Cls.getMethod("OooOO0o").invoke(null);
+                String drmId = (String) qh2Cls.getMethod("OooO0oo", int.class).invoke(null, 32);
+                String gsfId = (String) qh2Cls.getMethod("OooO0Oo").invoke(null);
+                String appSetId = (String) qh2Cls.getMethod("OooOO0o").invoke(null);
+                String ipAddr = (String) qh2Cls.getMethod("OooO").invoke(null);
+
+                Object[] argsId = buildCopyDefaultArgs(copyDefault);
+                argsId[0] = cfg;
+                argsId[2] = imei1;
+                argsId[4] = imei2;
+                argsId[6] = androidId;
+                argsId[8] = wifiMac;
+                argsId[10] = wifiSsid;
+                argsId[12] = wifiBssid;
+                argsId[14] = btMac;
+                argsId[16] = simSub;
+                argsId[18] = simSer;
+                argsId[20] = mobNo;
+                argsId[28] = hwSer;
+                argsId[30] = adsId;
+                argsId[32] = drmId;
+                argsId[34] = gsfId;
+                argsId[36] = appSetId;
+                argsId[38] = ipAddr;
+                argsId[60] = 1475695957;
+                argsId[61] = 134217685;
+                argsId[62] = null;
+                cfg = copyDefault.invoke(null, argsId);
+
+                // 2) Randomize Fingerprint / Device Model + OS using pe1 + qh2.OooO00o
+                String devSummary = "";
+                try {
+                    List<?> brands = (List<?>) devRepoCls.getMethod("OooO0Oo").invoke(devRepo);
+                    if (brands != null && !brands.isEmpty()) {
+                        Object brandObj = brands.get(rng.nextInt(brands.size()));
+                        String brandName = (String) brandObj.getClass().getField("OooO00o").get(brandObj);
+                        List<?> models = (List<?>) devRepoCls.getMethod("OooO0o0", String.class).invoke(devRepo, brandName);
+                        if (models != null && !models.isEmpty()) {
+                            Object bk3 = models.get(rng.nextInt(models.size()));
+                            String modelId = (String) bk3.getClass().getField("OooO0oo").get(bk3);
+                            String fallbackOs = (String) bk3.getClass().getField("OooOOOo").get(bk3);
+                            String osVer = fallbackOs;
+                            List<?> osList = (List<?>) devRepoCls.getMethod("OooO", String.class).invoke(devRepo, modelId);
+                            if (osList != null && !osList.isEmpty()) {
+                                Object vx3 = osList.get(rng.nextInt(osList.size()));
+                                String v = (String) vx3.getClass().getField("OooO00o").get(vx3);
+                                if (v != null && !v.isEmpty()) osVer = v;
+                            }
+                            Class<?> bk3Cls = Class.forName("bk3", false, cl);
+                            cfg = qh2Cls.getMethod("OooO00o", hookConfigCls, bk3Cls, String.class, boolean.class)
+                                    .invoke(null, cfg, bk3, osVer, true);
+                            String devModel = (String) bk3.getClass().getField("OooO0oo").get(bk3);
+                            devSummary = brandName + " " + devModel + " (A" + osVer + ")";
+                        }
+                    }
+                } catch (Throwable t) {
+                    warn("Fingerprint random step failed", t);
+                }
+
+                // 3) Randomize SIM Country + Operator using s30
+                String simIso = "";
+                try {
+                    List<?> countries = (List<?>) simRepoCls.getMethod("OooO0O0").invoke(simRepo);
+                    if (countries != null && !countries.isEmpty()) {
+                        String country = (String) countries.get(rng.nextInt(countries.size()));
+                        List<?> ops = (List<?>) simRepoCls.getMethod("OooO0oo", String.class).invoke(simRepo, country);
+                        if (ops != null && !ops.isEmpty()) {
+                            String op = (String) ops.get(rng.nextInt(ops.size()));
+                            List<?> mccs = (List<?>) simRepoCls.getMethod("OooO0Oo", String.class).invoke(simRepo, op);
+                            String mcc = (mccs != null && !mccs.isEmpty()) ? (String) mccs.get(rng.nextInt(mccs.size())) : "51010";
+                            String iso = (String) simRepoCls.getMethod("OooO0o0", String.class).invoke(simRepo, country);
+                            if (iso == null) iso = "";
+                            simIso = iso.toUpperCase(java.util.Locale.ROOT);
+                            Object[] argsSim = buildCopyDefaultArgs(copyDefault);
+                            argsSim[0] = cfg;
+                            argsSim[22] = iso;
+                            argsSim[23] = country;
+                            argsSim[24] = op;
+                            argsSim[25] = mcc;
+                            argsSim[60] = -31457281;
+                            argsSim[61] = 134217727;
+                            argsSim[62] = null;
+                            cfg = copyDefault.invoke(null, argsSim);
+                        }
+                    }
+                } catch (Throwable t) {
+                    warn("SIM random step failed", t);
+                }
+
+                // 4) Save to af_secure_mmkv via lc2.OooO00o(HookConfig)
+                hookRepoCls.getMethod("OooO00o", hookConfigCls).invoke(hookRepo, cfg);
+                lastSummary = (!devSummary.isEmpty() ? devSummary : "Device")
+                        + (!simIso.isEmpty() ? " · " + simIso : "");
+            }
+
+            if (!lastSummary.isEmpty()) {
+                info("AF_RANDOMIZE done: " + lastSummary);
+                try {
+                    File outFile = new File(context.getFilesDir(), "af_last_random.txt");
+                    try (FileOutputStream fos = new FileOutputStream(outFile, false)) {
+                        fos.write(lastSummary.getBytes(StandardCharsets.UTF_8));
+                    }
+                } catch (Throwable ioErr) {
+                    warn("Failed writing af_last_random.txt", ioErr);
+                }
+                android.content.Intent done = new android.content.Intent("com.termux.AF_RANDOMIZE_DONE");
+                done.putExtra("summary", lastSummary);
+                context.sendBroadcast(done);
+            }
+        } catch (Throwable t) {
+            warn("handleRemoteRandomize failed", t);
+        }
+    }
+
+    private static Object[] buildCopyDefaultArgs(Method copyDefault) {
+        Class<?>[] pTypes = copyDefault.getParameterTypes();
+        Object[] args = new Object[pTypes.length];
+        for (int i = 0; i < pTypes.length; i++) {
+            if (pTypes[i] == boolean.class) args[i] = Boolean.FALSE;
+            else if (pTypes[i] == int.class) args[i] = 0;
+        }
+        return args;
     }
 }
