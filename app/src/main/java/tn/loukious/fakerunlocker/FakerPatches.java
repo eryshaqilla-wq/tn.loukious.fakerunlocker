@@ -1094,8 +1094,52 @@ final class FakerPatches {
                             return chain.proceed();
                         }
                     });
-        } catch (Throwable t) {
+            } catch (Throwable t) {
             warn("Failed to hook LoggerReceiver.onReceive", t);
+        }
+        installRestoreSelectionsFix(classLoader);
+    }
+
+    private void installRestoreSelectionsFix(final ClassLoader classLoader) {
+        if (!installedHooks.add("restore_selections_sync_fix")) {
+            return;
+        }
+        try {
+            Class<?> vmCls = Class.forName(
+                    "com.android1500.androidfaker.ui.platform.feature.hook.OooO0o", false, classLoader);
+            hookAllNamedMethods(vmCls, "OooOOo0", "HookViewModel.OooOOo0",
+                    new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            try {
+                                Object vm = chain.getThisObject();
+                                if (vm != null) {
+                                    Field fHookRepo = vmCls.getField("OooO0oo");
+                                    Field fDevRepo = vmCls.getField("OooO");
+                                    Field fPkg = vmCls.getField("OooOO0O");
+                                    Object hookRepo = fHookRepo.get(vm);
+                                    Object devRepo = fDevRepo.get(vm);
+                                    String pkg = (String) fPkg.get(vm);
+                                    if (hookRepo != null && devRepo != null && pkg != null) {
+                                        Object cfg = hookRepo.getClass().getMethod("get", String.class).invoke(hookRepo, pkg);
+                                        if (cfg != null) {
+                                            String mfg = (String) cfg.getClass().getMethod("getManufacturer").invoke(cfg);
+                                            if (mfg != null && !mfg.isEmpty()) {
+                                                devRepo.getClass().getMethod("OooO00o", String.class).invoke(devRepo, mfg);
+                                            }
+                                            String mdl = (String) cfg.getClass().getMethod("getModel").invoke(cfg);
+                                            if (mdl != null && !mdl.isEmpty()) {
+                                                devRepo.getClass().getMethod("OooO0oO", String.class).invoke(devRepo, mdl);
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                            return chain.proceed();
+                        }
+                    });
+        } catch (Throwable t) {
+            warn("Failed to hook HookViewModel.OooOOo0", t);
         }
     }
 
@@ -1156,6 +1200,7 @@ final class FakerPatches {
 
             java.util.Random rng = new java.util.Random();
             String lastSummary = "";
+            String lastDetail = "";
 
             for (java.util.Map.Entry<String, Object> entry : cfgMap.entrySet()) {
                 Object cfg = entry.getValue();
@@ -1204,6 +1249,7 @@ final class FakerPatches {
 
                 // 2) Randomize Fingerprint / Device Model + OS using pe1 + qh2.OooO00o
                 String devSummary = "";
+                String fpDetail = "";
                 try {
                     List<?> brands = (List<?>) devRepoCls.getMethod("OooO0Oo").invoke(devRepo);
                     if (brands != null && !brands.isEmpty()) {
@@ -1225,7 +1271,20 @@ final class FakerPatches {
                             cfg = qh2Cls.getMethod("OooO00o", hookConfigCls, bk3Cls, String.class, boolean.class)
                                     .invoke(null, cfg, bk3, osVer, true);
                             String devModel = (String) bk3.getClass().getField("OooO0oo").get(bk3);
+                            String realBrand = (String) bk3.getClass().getField("OooO0oO").get(bk3);
+                            String devMfg = (String) bk3.getClass().getField("OooO0o").get(bk3);
+                            String devFp = (String) bk3.getClass().getField("OooOOO").get(bk3);
+                            String devBoard = (String) bk3.getClass().getField("OooO0Oo").get(bk3);
+                            String devDevice = (String) bk3.getClass().getField("OooO0o0").get(bk3);
+                            String devProduct = (String) bk3.getClass().getField("OooO0OO").get(bk3);
+                            String devHw = (String) bk3.getClass().getField("OooOO0O").get(bk3);
+                            String devSdk = (String) bk3.getClass().getField("OooOOo0").get(bk3);
                             devSummary = brandName + " " + devModel + " (A" + osVer + ")";
+                            fpDetail = "Brand: " + realBrand + "\nModel: " + devModel
+                                    + "\nManufacturer: " + devMfg + "\nDevice: " + devDevice
+                                    + "\nProduct: " + devProduct + "\nBoard: " + devBoard
+                                    + "\nHardware: " + devHw + "\nOS: Android " + osVer + " (SDK " + devSdk + ")"
+                                    + "\nFingerprint: " + devFp;
                         }
                     }
                 } catch (Throwable t) {
@@ -1234,6 +1293,7 @@ final class FakerPatches {
 
                 // 3) Randomize SIM Country + Operator using s30
                 String simIso = "";
+                String simDetail = "";
                 try {
                     List<?> countries = (List<?>) simRepoCls.getMethod("OooO0O0").invoke(simRepo);
                     if (countries != null && !countries.isEmpty()) {
@@ -1256,6 +1316,8 @@ final class FakerPatches {
                             argsSim[61] = 134217727;
                             argsSim[62] = null;
                             cfg = copyDefault.invoke(null, argsSim);
+                            simDetail = "SIM Country: " + country + " (" + simIso + ")"
+                                    + "\nSIM Operator: " + op + " (" + mcc + ")";
                         }
                     }
                 } catch (Throwable t) {
@@ -1266,6 +1328,17 @@ final class FakerPatches {
                 hookRepoCls.getMethod("OooO00o", hookConfigCls).invoke(hookRepo, cfg);
                 lastSummary = (!devSummary.isEmpty() ? devSummary : "Device")
                         + (!simIso.isEmpty() ? " · " + simIso : "");
+                lastDetail = "[" + entry.getKey() + "]\n"
+                        + "IMEI1: " + imei1 + "\nIMEI2: " + imei2
+                        + "\nAndroid ID: " + androidId + "\nHW Serial: " + hwSer
+                        + "\nWiFi MAC: " + wifiMac + "\nWiFi SSID: " + wifiSsid
+                        + "\nWiFi BSSID: " + wifiBssid + "\nBT MAC: " + btMac
+                        + "\nSIM Sub: " + simSub + "\nSIM Serial: " + simSer
+                        + "\nMobile No: " + mobNo + "\nAds ID: " + adsId
+                        + "\nDRM ID: " + drmId + "\nGSF ID: " + gsfId
+                        + "\nApp Set ID: " + appSetId + "\nIP Addr: " + ipAddr
+                        + (fpDetail.isEmpty() ? "" : "\n" + fpDetail)
+                        + (simDetail.isEmpty() ? "" : "\n" + simDetail) + "\n";
             }
 
             if (!lastSummary.isEmpty()) {
@@ -1274,6 +1347,10 @@ final class FakerPatches {
                     File outFile = new File(context.getFilesDir(), "af_last_random.txt");
                     try (FileOutputStream fos = new FileOutputStream(outFile, false)) {
                         fos.write(lastSummary.getBytes(StandardCharsets.UTF_8));
+                    }
+                    File detailFile = new File(context.getFilesDir(), "af_last_random_detail.txt");
+                    try (FileOutputStream fos = new FileOutputStream(detailFile, false)) {
+                        fos.write(lastDetail.getBytes(StandardCharsets.UTF_8));
                     }
                 } catch (Throwable ioErr) {
                     warn("Failed writing af_last_random.txt", ioErr);
