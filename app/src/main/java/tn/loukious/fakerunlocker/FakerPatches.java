@@ -1562,7 +1562,7 @@ final class FakerPatches {
         }
     }
 
-    private static void saveHookConfigJson(File file, Object cfg) {
+    private void saveHookConfigJson(File file, Object cfg) {
         try {
             org.json.JSONObject jo = new org.json.JSONObject();
             for (Field f : cfg.getClass().getDeclaredFields()) {
@@ -1591,7 +1591,7 @@ final class FakerPatches {
         }
     }
 
-    private static Object loadHookConfigJson(File file, Object templateCfg, Method copyDefault) {
+    private Object loadHookConfigJson(File file, Object templateCfg, Method copyDefault) {
         try {
             byte[] data;
             try (FileInputStream fis = new FileInputStream(file)) {
